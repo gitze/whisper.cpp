@@ -815,6 +815,9 @@ struct vad_time_mapping {
 };
 
 struct whisper_state {
+    // speculative decoding: token sequences of earlier results (prompt tail + result), newest last
+    std::vector<std::vector<whisper_token>> spec_hist;
+
     int64_t t_sample_us = 0;
     int64_t t_encode_us = 0;
     int64_t t_decode_us = 0;
@@ -7000,6 +7003,80 @@ static bool whisper_vad(
     return true;
 }
 
+// speculative decoding: number of draft tokens per decoder pass (env WHISPER_SPEC, 0 = off)
+static int whisper_spec_n_draft() {
+    static const int n = [] {
+        const char * e = getenv("WHISPER_SPEC");
+        return e ? std::max(0, atoi(e)) : 0;
+    }();
+    return n;
+}
+
+// draft = the most frequent continuation of the last 3 (else 2, 1) context tokens in earlier results and in the
+// prompt, chosen token by token among the matches (ties: the most recent); all timestamps count as equal for the
+// match, a draft stops before a timestamp
+static void whisper_spec_draft(
+        whisper_context & ctx,
+        const std::vector<std::vector<whisper_token>> & hist,
+        const std::vector<whisper_token> & prompt,
+        const std::vector<whisper_token_data> & seq,
+        int n_draft,
+        std::vector<whisper_token> & draft) {
+    draft.clear();
+    if (n_draft <= 0) {
+        return;
+    }
+    const whisper_token beg = whisper_token_beg(&ctx);
+    auto norm = [beg](whisper_token t) { return t >= beg ? beg : t; };
+
+    // context: last tokens of prompt + sequence
+    whisper_token cur[3];
+    int n_cur = 0;
+    for (int k = (int) seq.size() - 1; k >= 0 && n_cur < 3; --k) cur[2 - n_cur++] = norm(seq[k].id);
+    for (int k = (int) prompt.size() - 1; k >= 0 && n_cur < 3; --k) cur[2 - n_cur++] = norm(prompt[k]);
+
+    // candidates: (sequence, first token after the match), newest first
+    std::vector<std::pair<const std::vector<whisper_token> *, int>> cand;
+    auto collect = [&](const std::vector<whisper_token> & h, int n) {
+        for (int p = (int) h.size() - 2; p >= n - 1; --p) {
+            bool ok = h[p + 1] < beg;
+            for (int q = 0; q < n && ok; ++q) ok = norm(h[p - q]) == cur[2 - q];
+            if (ok) cand.emplace_back(&h, p + 1);
+        }
+    };
+
+    static const int min_n = getenv("WHISPER_SPEC_MIN_N") ? atoi(getenv("WHISPER_SPEC_MIN_N")) : 2;
+    for (int n = std::min(3, n_cur); n >= std::max(1, min_n) && cand.empty(); --n) {
+        if (n == 1) {
+            // one token is a weak match: text tokens only, short draft
+            if (cur[2] >= whisper_token_eot(&ctx)) return;
+            n_draft = std::min(n_draft, 4);
+        }
+        for (int k = (int) hist.size() - 1; k >= 0; --k) collect(hist[k], n);
+        collect(prompt, n);
+    }
+
+    std::vector<std::pair<whisper_token, int>> votes;
+    for (int j = 0; j < n_draft && !cand.empty(); ++j) {
+        votes.clear();
+        for (const auto & c : cand) {
+            const auto & h = *c.first;
+            const int q = c.second + j;
+            if (q >= (int) h.size() || h[q] >= beg) continue;
+            auto it = std::find_if(votes.begin(), votes.end(), [&](const auto & v) { return v.first == h[q]; });
+            if (it == votes.end()) votes.emplace_back(h[q], 1); else it->second++;
+        }
+        if (votes.empty()) break;
+        // stable: on a tie the token seen first (newest candidate) wins
+        const auto best = *std::max_element(votes.begin(), votes.end(), [](const auto & x, const auto & y) { return x.second < y.second; });
+        draft.push_back(best.first);
+        cand.erase(std::remove_if(cand.begin(), cand.end(), [&](const auto & c) {
+            const int q = c.second + j;
+            return q >= (int) c.first->size() || (*c.first)[q] != best.first;
+        }), cand.end());
+    }
+}
+
 int whisper_full_with_state(
         struct whisper_context * ctx,
           struct whisper_state * state,
@@ -7319,6 +7396,15 @@ int whisper_full_with_state(
                 }
             }
 
+            // speculative decoding: one greedy decoder at temperature 0 only
+            const bool spec_on = whisper_spec_n_draft() > 0 && n_decoders_cur == 1 && t_cur < 1e-6f &&
+                params.strategy == whisper_sampling_strategy::WHISPER_SAMPLING_GREEDY && params.n_grammar_rules == 0;
+            int spec_pos0 = -1;                    // position of the first spec_batch token in the last decoder pass
+            int spec_row0 = 0;                     // its row in that pass (the prompt pass: last prompt token)
+            std::vector<whisper_token> spec_batch; // tokens of the last decoder pass: last sampled token + draft
+            std::vector<whisper_token> spec_draft;
+            int spec_passes = 0, spec_drafted = 0, spec_accepted = 0;
+
             // init prompt and kv cache for the current iteration
             // TODO: do not recompute the prompt if it is the same as previous time
             {
@@ -7390,6 +7476,35 @@ int whisper_full_with_state(
                 // no_speech_prob is read at SOT, which follows the past prompt; request its logits row too
                 const int sot_index = (int) prompt.size() - (int) prompt_init.size();
                 state->batch.logits[sot_index] = 1;
+
+                // speculative decoding: guess the first token (a timestamp, or text without timestamps) and the
+                // tokens after it, so that the prompt pass already checks them
+                if (spec_on) {
+                    std::vector<whisper_token_data> guess;
+                    if (!params.no_timestamps) {
+                        guess.push_back({});
+                        guess[0].id = whisper_token_beg(ctx);
+                    }
+                    const int n_room = (int) state->kv_self.size - (int) prompt.size() - 2;
+                    whisper_spec_draft(*ctx, state->spec_hist, prompt, guess, std::min(whisper_spec_n_draft(), n_room), spec_draft);
+                    if (!params.no_timestamps) {
+                        spec_draft.insert(spec_draft.begin(), guess[0].id);
+                    }
+                    auto & batch = state->batch;
+                    spec_batch.assign(1, prompt.back());
+                    for (const whisper_token t : spec_draft) {
+                        spec_batch.push_back(t);
+                        batch.token   [batch.n_tokens]    = t;
+                        batch.pos     [batch.n_tokens]    = batch.n_tokens;
+                        batch.n_seq_id[batch.n_tokens]    = 1;
+                        batch.seq_id  [batch.n_tokens][0] = 0;
+                        batch.logits  [batch.n_tokens]    = 1;
+                        batch.n_tokens++;
+                    }
+                    spec_pos0 = prompt.size() - 1;
+                    spec_row0 = prompt.size() - 1;
+                    spec_drafted += spec_draft.size();
+                }
 
                 if (!whisper_decode_internal(*ctx, *state, state->batch, params.n_threads, false, params.abort_callback, params.abort_callback_user_data)) {
                     WHISPER_LOG_ERROR("%s: failed to decode\n", __func__);
@@ -7677,6 +7792,55 @@ int whisper_full_with_state(
 
                 state->t_sample_us += ggml_time_us() - t_start_sample_us;
 
+                // speculative decoding: the logits of a correct draft token are already computed
+                if (spec_on) {
+                    auto & decoder = state->decoders[0];
+                    const whisper_token tok = decoder.sequence.tokens.back().id;
+                    const int n_past = prompt.size() + i;
+                    const int r = n_past - spec_pos0;
+
+                    if (spec_pos0 >= 0 && r > 0 && r < (int) spec_batch.size() && spec_batch[r] == tok) {
+                        decoder.i_batch = spec_row0 + r;
+                        spec_accepted++;
+                    } else {
+                        if (spec_pos0 >= 0) {
+                            whisper_kv_cache_seq_rm(state->kv_self, 0, n_past, -1); // rejected draft tokens
+                        }
+                        const int n_room = std::min(n_max - i - 1, (int) state->kv_self.size - n_past - 1);
+                        whisper_spec_draft(*ctx, state->spec_hist, prompt, decoder.sequence.tokens,
+                                std::min(whisper_spec_n_draft(), n_room), spec_draft);
+
+                        spec_batch.assign(1, tok);
+                        spec_batch.insert(spec_batch.end(), spec_draft.begin(), spec_draft.end());
+
+                        auto & batch = state->batch;
+                        batch.n_tokens = 0;
+                        for (const whisper_token t : spec_batch) {
+                            batch.token   [batch.n_tokens]    = t;
+                            batch.pos     [batch.n_tokens]    = n_past + batch.n_tokens;
+                            batch.n_seq_id[batch.n_tokens]    = 1;
+                            batch.seq_id  [batch.n_tokens][0] = 0;
+                            batch.logits  [batch.n_tokens]    = 1;
+                            batch.n_tokens++;
+                        }
+
+                        if (!whisper_decode_internal(*ctx, *state, state->batch, params.n_threads, false, params.abort_callback, params.abort_callback_user_data)) {
+                            WHISPER_LOG_ERROR("%s: failed to decode\n", __func__);
+                            return -9;
+                        }
+                        spec_pos0 = n_past;
+                        spec_row0 = 0;
+                        decoder.i_batch = 0;
+                        spec_passes++;
+                        spec_drafted += spec_draft.size();
+                    }
+
+                    const int64_t t_start_sample_us = ggml_time_us();
+                    whisper_process_logits(*ctx, *state, decoder, params, t_cur);
+                    state->t_sample_us += ggml_time_us() - t_start_sample_us;
+                    continue;
+                }
+
                 // obtain logits for the next token
                 {
                     auto & batch = state->batch;
@@ -7758,6 +7922,10 @@ int whisper_full_with_state(
                 }
             }
 
+            if (spec_on && getenv("WHISPER_SPEC_STATS")) {
+                WHISPER_LOG_INFO("%s: spec passes=%d drafted=%d accepted=%d\n", __func__, spec_passes, spec_drafted, spec_accepted);
+            }
+
             // rank the resulting sequences and select the best one
             {
                 double best_score = -INFINITY;
@@ -7819,6 +7987,19 @@ int whisper_full_with_state(
             }
 
             WHISPER_LOG_DEBUG("\n%s: failed to decode with temperature = %.2f\n", __func__, t_cur);
+        }
+
+        // speculative decoding: keep the result (with the prompt tail it followed) for later drafts
+        if (whisper_spec_n_draft() > 0) {
+            const auto & d = state->decoders[best_decoder_id];
+            if (!d.failed && d.sequence.result_len > 0 && prompt.size() >= 3) {
+                std::vector<whisper_token> h(prompt.end() - 3, prompt.end());
+                for (int k = 0; k < d.sequence.result_len; ++k) h.push_back(d.sequence.tokens[k].id);
+                auto & hist = state->spec_hist;
+                hist.erase(std::remove(hist.begin(), hist.end(), h), hist.end());
+                hist.push_back(std::move(h));
+                if (hist.size() > 256) hist.erase(hist.begin());
+            }
         }
 
         // output results through a user-provided callback
