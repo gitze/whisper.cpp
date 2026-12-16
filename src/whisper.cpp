@@ -4089,6 +4089,10 @@ int whisper_set_mel(
     return whisper_set_mel_with_state(ctx, ctx->state, data, n_len, n_mel);
 }
 
+void whisper_state_set_audio_ctx(struct whisper_state * state, int audio_ctx) {
+    state->exp_n_audio_ctx = audio_ctx;
+}
+
 int whisper_encode_with_state(struct whisper_context * ctx, struct whisper_state * state, int offset, int n_threads) {
     if (!whisper_encode_internal(*ctx, *state, offset, n_threads, nullptr, nullptr)) {
         WHISPER_LOG_ERROR("%s: failed to eval\n", __func__);
@@ -4109,6 +4113,10 @@ int whisper_encode(struct whisper_context * ctx, int offset, int n_threads) {
 
 int whisper_decode_with_state(struct whisper_context * ctx, struct whisper_state * state, const whisper_token * tokens, int n_tokens, int n_past, int n_threads) {
     whisper_batch_prep_legacy(state->batch, tokens, n_tokens, n_past, 0);
+    // the header promises one logits row per token; the legacy prep only requests the last row
+    for (int i = 0; i < n_tokens; ++i) {
+        state->batch.logits[i] = 1;
+    }
 
     whisper_kv_cache_seq_rm(state->kv_self, 0, n_past, -1);
 

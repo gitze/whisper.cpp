@@ -322,6 +322,10 @@ extern "C" {
                                int   offset,
                                int   n_threads);
 
+    // Audio context length (encoder frames, <= n_audio_ctx) used by whisper_encode*/whisper_decode* on this state; 0 = model default.
+    // whisper_full* sets it from params.audio_ctx itself.
+    WHISPER_API void whisper_state_set_audio_ctx(struct whisper_state * state, int audio_ctx);
+
     // Run the Whisper decoder to obtain the logits and probabilities for the next token.
     // Make sure to call whisper_encode() first.
     // tokens + n_tokens is the provided context for the decoder.
