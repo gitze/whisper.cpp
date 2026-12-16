@@ -1,3 +1,4 @@
+#include <cctype>
 #include "whisper.h"
 #include "whisper-arch.h"
 #include "whisper-logging.h"
@@ -3340,48 +3341,76 @@ static bool log_mel_spectrogram(
 // R"('s|'t|'re|'ve|'m|'ll|'d| ?[[:alpha:]]+| ?[[:digit:]]+| ?[^\s[:alpha:][:digit:]]+|\s+(?!\S)|\s+)"
 //
 static std::vector<whisper_vocab::id> tokenize(const whisper_vocab & vocab, const std::string & text) {
+    // GPT-2 pre-tokenization by hand: std::regex has no \p{L}, so bytes >= 0x80 (UTF-8 multibyte, e.g. umlauts)
+    // are treated as letters. Approximation: non-letter symbols outside ASCII (e.g. euro sign) are not split off.
+    auto is_letter = [](unsigned char c) { return std::isalpha(c) || c >= 0x80; };
+    auto is_digit  = [](unsigned char c) { return std::isdigit(c) != 0; };
+    auto is_space  = [](unsigned char c) { return c < 0x80 && std::isspace(c); };
+
     std::vector<std::string> words;
-
-    // first split the text into words
     {
-        std::string str = text;
-        std::string pat = R"('s|'t|'re|'ve|'m|'ll|'d| ?[[:alpha:]]+| ?[[:digit:]]+| ?[^\s[:alpha:][:digit:]]+|\s+(?!\S)|\s+)";
-
-        std::regex re(pat);
-        std::smatch m;
-
-        while (std::regex_search(str, m, re)) {
-            for (auto x : m) {
-                words.push_back(x);
+        const size_t n = text.size();
+        size_t i = 0;
+        while (i < n) {
+            static const char * contractions[] = { "'s", "'t", "'re", "'ve", "'m", "'ll", "'d" };
+            bool done = false;
+            for (const char * c : contractions) {
+                const size_t l = strlen(c);
+                if (text.compare(i, l, c) == 0) { words.push_back(text.substr(i, l)); i += l; done = true; break; }
             }
-            str = m.suffix();
+            if (done) continue;
+
+            size_t j = i + ((text[i] == ' ' && i + 1 < n && !is_space(text[i + 1])) ? 1 : 0);
+            if (j < n && !is_space(text[j])) {
+                const unsigned char c = text[j];
+                size_t k = j;
+                if (is_letter(c))     { while (k < n && is_letter(text[k])) ++k; }
+                else if (is_digit(c)) { while (k < n && is_digit(text[k])) ++k; }
+                else                  { while (k < n && !is_space(text[k]) && !is_letter(text[k]) && !is_digit(text[k])) ++k; }
+                words.push_back(text.substr(i, k - i));
+                i = k;
+                continue;
+            }
+
+            // whitespace run: \s+(?!\S) leaves the last space for the next word, \s+ takes a lone space
+            size_t k = i;
+            while (k < n && is_space(text[k])) ++k;
+            if (k < n && k - i > 1) --k;
+            words.push_back(text.substr(i, k - i));
+            i = k;
         }
     }
 
-    // find the longest tokens that form the words:
+    // byte-pair merging as in tiktoken: the rank of a token is its id; repeatedly merge the adjacent pair whose
+    // concatenation is a token with the lowest id
     std::vector<whisper_vocab::id> tokens;
     for (const auto & word : words) {
         if (word.empty()) continue;
 
-        int i = 0;
-        int n = word.size();
-        while (i < n) {
-            int j = n;
-            bool found = false;
-            while (j > i) {
-                auto sub = word.substr(i, j-i);
-                auto it = vocab.token_to_id.find(sub);
-                if (it != vocab.token_to_id.end()) {
-                    tokens.push_back(it->second);
-                    i = j;
-                    found = true;
-                    break;
+        std::vector<std::string> parts;
+        for (char c : word) parts.emplace_back(1, c);
+
+        while (parts.size() > 1) {
+            int best = -1;
+            whisper_vocab::id best_id = 0;
+            for (size_t i = 0; i + 1 < parts.size(); ++i) {
+                auto it = vocab.token_to_id.find(parts[i] + parts[i + 1]);
+                if (it != vocab.token_to_id.end() && (best < 0 || it->second < best_id)) {
+                    best = (int) i;
+                    best_id = it->second;
                 }
-                --j;
             }
-            if (!found) {
+            if (best < 0) break;
+            parts[best] += parts[best + 1];
+            parts.erase(parts.begin() + best + 1);
+        }
+
+        for (const auto & part : parts) {
+            auto it = vocab.token_to_id.find(part);
+            if (it != vocab.token_to_id.end()) {
+                tokens.push_back(it->second);
+            } else {
                 WHISPER_LOG_ERROR("unknown token\n");
-                ++i;
             }
         }
     }
@@ -7113,11 +7142,17 @@ int whisper_full_with_state(
 
         // tokenize the initial prompt
         if (!params.prompt_tokens && params.initial_prompt) {
+            // as in openai/whisper and faster-whisper: " " + prompt.strip()
+            std::string prompt_text = params.initial_prompt;
+            const size_t pa = prompt_text.find_first_not_of(" \t\r\n");
+            const size_t pb = prompt_text.find_last_not_of(" \t\r\n");
+            prompt_text = pa == std::string::npos ? std::string() : " " + prompt_text.substr(pa, pb - pa + 1);
+
             prompt_tokens.resize(1024);
-            int n_needed = whisper_tokenize(ctx, params.initial_prompt, prompt_tokens.data(), prompt_tokens.size());
+            int n_needed = whisper_tokenize(ctx, prompt_text.c_str(), prompt_tokens.data(), prompt_tokens.size());
             if (n_needed < 0) {
                 prompt_tokens.resize(-n_needed);
-                n_needed = whisper_tokenize(ctx, params.initial_prompt, prompt_tokens.data(), prompt_tokens.size());
+                n_needed = whisper_tokenize(ctx, prompt_text.c_str(), prompt_tokens.data(), prompt_tokens.size());
             }
             prompt_tokens.resize(n_needed);
             params.prompt_tokens   = prompt_tokens.data();
