@@ -78,6 +78,7 @@ struct whisper_params {
     int32_t progress_step = 5;
     int32_t max_context   = -1;
     int32_t max_len       = 0;
+    int32_t max_tokens    = 0;
     int32_t best_of       = 2;
     int32_t beam_size     = -1;
     int32_t audio_ctx     = 0;
@@ -519,6 +520,10 @@ void get_req_parameters(const Request & req, whisper_params & params)
     if (req.has_file("word_thold"))
     {
         params.word_thold = std::stof(req.get_file_value("word_thold").content);
+    }
+    if (req.has_file("max_tokens"))
+    {
+        params.max_tokens = std::stoi(req.get_file_value("max_tokens").content);
     }
     if (req.has_file("entropy_thold"))
     {
@@ -962,6 +967,7 @@ int main(int argc, char ** argv) {
             wparams.no_speech_thold  = params.no_speech_thold;
             wparams.temperature_inc  = params.temperature_inc;
             wparams.entropy_thold    = params.entropy_thold;
+            wparams.max_tokens       = params.max_tokens;
             wparams.logprob_thold    = params.logprob_thold;
 
             wparams.no_timestamps    = params.no_timestamps;
