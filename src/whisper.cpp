@@ -4201,6 +4201,62 @@ const char * whisper_lang_str_full(int id) {
     return nullptr;
 }
 
+// language id and probabilities from the logits row of a lone SOT token
+static int whisper_lang_from_logits(struct whisper_context * ctx, struct whisper_state * state, const float * logits, float * lang_probs) {
+    auto & logits_id = state->decoders[0].logits_id;
+    logits_id.clear();
+
+    for (const auto & kv : g_lang) {
+        const auto token_lang = whisper_token_lang(ctx, kv.second.first);
+        logits_id.emplace_back(logits[token_lang], kv.second.first);
+    }
+
+    // sort descending
+    {
+        using pair_type = std::remove_reference<decltype(logits_id)>::type::value_type;
+        std::sort(logits_id.begin(), logits_id.end(), [](const pair_type & a, const pair_type & b) {
+            return a.first > b.first;
+        });
+    }
+
+    // softmax
+    {
+        const auto max = logits_id[0].first;
+
+        double sum = 0.0f;
+        for (auto & kv : logits_id) {
+            kv.first = exp(kv.first - max);
+            sum += kv.first;
+        }
+
+        for (auto & kv : logits_id) {
+            kv.first /= sum;
+        }
+    }
+
+    {
+        for (const auto & prob : logits_id) {
+            if (lang_probs) {
+                lang_probs[prob.second] = prob.first;
+            }
+
+            //printf("%s: lang %2d (%3s): %f\n", __func__, prob.second, whisper_lang_str(prob.second), prob.first);
+        }
+    }
+
+    return logits_id[0].second;
+}
+
+// env WHISPER_LANG_GUESS=<lang>: with language "auto", decode the first prompt as this language and detect the
+// language in the same decoder pass; only another result costs a second pass. -1 = off
+static int whisper_lang_guess() {
+    static const int id = [] {
+        const char * env = getenv("WHISPER_LANG_GUESS");
+        return env && *env ? whisper_lang_id(env) : -1;
+    }();
+    return id;
+}
+
 static int whisper_lang_auto_detect_internal(
         struct whisper_context * ctx,
           struct whisper_state * state,
@@ -4238,48 +4294,7 @@ static int whisper_lang_auto_detect_internal(
         return -7;
     }
 
-    auto & logits_id = state->decoders[0].logits_id;
-    logits_id.clear();
-
-    for (const auto & kv : g_lang) {
-        const auto token_lang = whisper_token_lang(ctx, kv.second.first);
-        logits_id.emplace_back(state->logits[token_lang], kv.second.first);
-    }
-
-    // sort descending
-    {
-        using pair_type = std::remove_reference<decltype(logits_id)>::type::value_type;
-        std::sort(logits_id.begin(), logits_id.end(), [](const pair_type & a, const pair_type & b) {
-            return a.first > b.first;
-        });
-    }
-
-    // softmax
-    {
-        const auto max = logits_id[0].first;
-
-        double sum = 0.0f;
-        for (auto & kv : logits_id) {
-            kv.first = exp(kv.first - max);
-            sum += kv.first;
-        }
-
-        for (auto & kv : logits_id) {
-            kv.first /= sum;
-        }
-    }
-
-    {
-        for (const auto & prob : logits_id) {
-            if (lang_probs) {
-                lang_probs[prob.second] = prob.first;
-            }
-
-            //printf("%s: lang %2d (%3s): %f\n", __func__, prob.second, whisper_lang_str(prob.second), prob.first);
-        }
-    }
-
-    return logits_id[0].second;
+    return whisper_lang_from_logits(ctx, state, state->logits.data(), lang_probs);
 }
 
 int whisper_lang_auto_detect_with_state(
@@ -7115,7 +7130,13 @@ int whisper_full_with_state(
     int lang_seek = -1;
 
     // auto-detect language if not specified
-    if (params.language == nullptr || strlen(params.language) == 0 || strcmp(params.language, "auto") == 0 || params.detect_language) {
+    const bool lang_auto = params.language == nullptr || strlen(params.language) == 0 || strcmp(params.language, "auto") == 0;
+    // the guess needs a first window that is really decoded: offset inside the audio and more than 100 ms left
+    bool lang_pending = lang_auto && !params.detect_language && whisper_lang_guess() >= 0 && whisper_is_multilingual(ctx) &&
+        params.duration_ms == 0 && params.offset_ms >= 0 && params.offset_ms/10 + 10 < state->mel.n_len_org;
+    if (lang_pending) {
+        params.language = whisper_lang_str(whisper_lang_guess());
+    } else if (lang_auto || params.detect_language) {
         std::vector<float> probs(whisper_lang_max_id() + 1, 0.0f);
 
         if (params.encoder_begin_callback) {
@@ -7484,46 +7505,80 @@ int whisper_full_with_state(
                     state->kv_self_n_dec = n_decoders_cur;
                 }
 
-                whisper_kv_cache_clear(state->kv_self);
-
-                whisper_batch_prep_legacy(state->batch, prompt.data(), prompt.size(), 0, 0);
-
-                // no_speech_prob is read at SOT, which follows the past prompt; request its logits row too
                 const int sot_index = (int) prompt.size() - (int) prompt_init.size();
-                state->batch.logits[sot_index] = 1;
 
-                // speculative decoding: guess the first token (a timestamp, or text without timestamps) and the
-                // tokens after it, so that the prompt pass already checks them
-                if (spec_on) {
-                    std::vector<whisper_token_data> guess;
-                    if (!params.no_timestamps) {
-                        guess.push_back({});
-                        guess[0].id = whisper_token_beg(ctx);
+                while (true) {
+                    whisper_kv_cache_clear(state->kv_self);
+
+                    whisper_batch_prep_legacy(state->batch, prompt.data(), prompt.size(), 0, 0);
+
+                    // no_speech_prob is read at SOT, which follows the past prompt; request its logits row too
+                    state->batch.logits[sot_index] = 1;
+
+                    // speculative decoding: guess the first token (a timestamp, or text without timestamps) and the
+                    // tokens after it, so that the prompt pass already checks them
+                    if (spec_on) {
+                        std::vector<whisper_token_data> guess;
+                        if (!params.no_timestamps) {
+                            guess.push_back({});
+                            guess[0].id = whisper_token_beg(ctx);
+                        }
+                        const int n_room = (int) state->kv_self.size - (int) prompt.size() - 3;
+                        whisper_spec_draft(*ctx, state->spec_hist, prompt, guess, std::min(whisper_spec_n_draft(), n_room), spec_draft);
+                        if (!params.no_timestamps) {
+                            spec_draft.insert(spec_draft.begin(), guess[0].id);
+                        }
+                        auto & batch = state->batch;
+                        spec_batch.assign(1, prompt.back());
+                        for (const whisper_token t : spec_draft) {
+                            spec_batch.push_back(t);
+                            batch.token   [batch.n_tokens]    = t;
+                            batch.pos     [batch.n_tokens]    = batch.n_tokens;
+                            batch.n_seq_id[batch.n_tokens]    = 1;
+                            batch.seq_id  [batch.n_tokens][0] = 0;
+                            batch.logits  [batch.n_tokens]    = 1;
+                            batch.n_tokens++;
+                        }
+                        spec_pos0 = prompt.size() - 1;
+                        spec_row0 = prompt.size() - 1;
+                        spec_drafted += spec_draft.size();
                     }
-                    const int n_room = (int) state->kv_self.size - (int) prompt.size() - 2;
-                    whisper_spec_draft(*ctx, state->spec_hist, prompt, guess, std::min(whisper_spec_n_draft(), n_room), spec_draft);
-                    if (!params.no_timestamps) {
-                        spec_draft.insert(spec_draft.begin(), guess[0].id);
-                    }
-                    auto & batch = state->batch;
-                    spec_batch.assign(1, prompt.back());
-                    for (const whisper_token t : spec_draft) {
-                        spec_batch.push_back(t);
-                        batch.token   [batch.n_tokens]    = t;
-                        batch.pos     [batch.n_tokens]    = batch.n_tokens;
-                        batch.n_seq_id[batch.n_tokens]    = 1;
-                        batch.seq_id  [batch.n_tokens][0] = 0;
-                        batch.logits  [batch.n_tokens]    = 1;
+
+                    // the language detection input, a lone SOT, as a second sequence in the same pass
+                    const int lang_row = state->batch.n_tokens;
+                    if (lang_pending) {
+                        auto & batch = state->batch;
+                        batch.token   [lang_row]    = whisper_token_sot(ctx);
+                        batch.pos     [lang_row]    = 0;
+                        batch.n_seq_id[lang_row]    = 1;
+                        batch.seq_id  [lang_row][0] = 1;
+                        batch.logits  [lang_row]    = 1;
                         batch.n_tokens++;
                     }
-                    spec_pos0 = prompt.size() - 1;
-                    spec_row0 = prompt.size() - 1;
-                    spec_drafted += spec_draft.size();
-                }
 
-                if (!whisper_decode_internal(*ctx, *state, state->batch, params.n_threads, false, params.abort_callback, params.abort_callback_user_data)) {
-                    WHISPER_LOG_ERROR("%s: failed to decode\n", __func__);
-                    return -8;
+                    if (!whisper_decode_internal(*ctx, *state, state->batch, params.n_threads, false, params.abort_callback, params.abort_callback_user_data)) {
+                        WHISPER_LOG_ERROR("%s: failed to decode\n", __func__);
+                        return -8;
+                    }
+
+                    if (!lang_pending) {
+                        break;
+                    }
+                    lang_pending = false;
+
+                    const size_t n_logits = ctx->vocab.id_to_token.size();
+                    std::vector<float> probs(whisper_lang_max_id() + 1, 0.0f);
+                    const int lang_id = whisper_lang_from_logits(ctx, state, state->logits.data() + lang_row*n_logits, probs.data());
+                    state->lang_id = lang_id;
+                    WHISPER_LOG_INFO("%s: auto-detected language: %s (p = %f)\n", __func__, whisper_lang_str(lang_id), probs[lang_id]);
+                    if (lang_id == whisper_lang_guess()) {
+                        whisper_kv_cache_seq_rm(state->kv_self, 1, -1, -1);
+                        break;
+                    }
+
+                    // wrong guess: repeat the prompt pass with the detected language
+                    params.language = whisper_lang_str(lang_id);
+                    prompt_init[1] = prompt[sot_index + 1] = whisper_token_lang(ctx, lang_id);
                 }
 
                 // Calculate no_speech probability after first decode.
